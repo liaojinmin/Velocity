@@ -25,14 +25,17 @@ import static com.velocitypowered.proxy.crypto.EncryptionUtils.generateServerId;
 
 import com.google.common.base.Preconditions;
 import com.google.common.primitives.Longs;
+import com.google.gson.JsonObject;
 import com.velocitypowered.api.event.connection.PreLoginEvent;
 import com.velocitypowered.api.event.connection.PreLoginEvent.PreLoginComponentResult;
 import com.velocitypowered.api.network.ProtocolVersion;
 import com.velocitypowered.api.proxy.crypto.IdentifiedKey;
 import com.velocitypowered.api.util.GameProfile;
 import com.velocitypowered.proxy.VelocityServer;
+import com.velocitypowered.proxy.config.NeteaseConfig;
 import com.velocitypowered.proxy.connection.MinecraftConnection;
 import com.velocitypowered.proxy.connection.MinecraftSessionHandler;
+import com.velocitypowered.proxy.connection.util.NeteaseResponse;
 import com.velocitypowered.proxy.crypto.IdentifiedKeyImpl;
 import com.velocitypowered.proxy.protocol.StateRegistry;
 import com.velocitypowered.proxy.protocol.netty.MinecraftDecoder;
@@ -50,7 +53,9 @@ import java.net.http.HttpResponse;
 import java.security.GeneralSecurityException;
 import java.security.KeyPair;
 import java.security.MessageDigest;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.ThreadLocalRandom;
 import net.kyori.adventure.text.Component;
@@ -58,6 +63,7 @@ import net.kyori.adventure.text.format.NamedTextColor;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.checkerframework.checker.nullness.qual.MonotonicNonNull;
+import org.jetbrains.annotations.NotNull;
 
 /**
  * Handles authenticating the player to Mojang's servers.
@@ -202,6 +208,13 @@ public class InitialLoginSessionHandler implements MinecraftSessionHandler {
       String serverId = generateServerId(decryptedSharedSecret, serverKeyPair.getPublic());
 
       String playerIp = ((InetSocketAddress) mcConnection.getRemoteAddress()).getHostString();
+
+      if (NeteaseConfig.getNeteaseConfig().isEnable()) {
+        neteaseHandle(serverId, playerIp, decryptedSharedSecret);
+        // 提前结束
+        return true;
+      }
+
       String url = String.format(MOJANG_HASJOINED_URL,
           urlFormParameterEscaper().escape(login.getUsername()), serverId);
 
@@ -282,6 +295,110 @@ public class InitialLoginSessionHandler implements MinecraftSessionHandler {
       mcConnection.close(true);
     }
     return true;
+  }
+
+  private void neteaseHandle(String serverId, String playerIp, byte[] decryptedSharedSecret) {
+    logger.info("neteaseMode start >>> UUID of player {} is {}", login.getUsername(), login.getHolderUuid());
+    JsonObject data = new JsonObject();
+    data.addProperty("username", login.getUsername());
+    data.addProperty("serverId", serverId);
+    data.addProperty("gameID", NeteaseConfig.getNeteaseConfig().getGameId());
+    // 请求网易认证服务
+    HttpRequest httpRequest = HttpRequest.newBuilder()
+            .headers("Content-Type", "application/json")
+            .uri(URI.create(NeteaseConfig.getNeteaseConfig().getAuthUrl()))
+            .POST(HttpRequest.BodyPublishers.ofString(data.toString()))
+            .build();
+    final HttpClient httpClient = server.createHttpClient();
+    httpClient.sendAsync(httpRequest, HttpResponse.BodyHandlers.ofString())
+            .whenCompleteAsync((response, throwable) -> {
+              if (mcConnection.isClosed()) {
+                // The player disconnected after we authenticated them.
+                return;
+              }
+
+              if (throwable != null) {
+                logger.error("Unable to authenticate player", throwable);
+                inbound.disconnect(Component.translatable("multiplayer.disconnect.authservers_down"));
+                return;
+              }
+
+              // Go ahead and enable encryption. Once the client sends EncryptionResponse, encryption
+              // is enabled.
+              try {
+                mcConnection.enableEncryption(decryptedSharedSecret);
+              } catch (GeneralSecurityException e) {
+                logger.error("Unable to enable encryption for connection", e);
+                // At this point, the connection is encrypted, but something's wrong on our side and
+                // we can't do anything about it.
+                mcConnection.close(true);
+                return;
+              }
+
+              if (response.statusCode() == 200) {
+                final NeteaseResponse authResponse = GENERAL_GSON.fromJson(response.body(), NeteaseResponse.class);
+                NeteaseResponse.Entity entity = authResponse.entity();
+
+                if (entity.id() == null) {
+                  inbound.disconnect(
+                          Component.translatable("velocity.error.online-mode-only", NamedTextColor.RED)
+                  );
+                } else {
+                  GameProfile profile = getGameProfile(entity);
+
+                  // Not so fast, now we verify the public key for 1.19.1+
+                  if (inbound.getIdentifiedKey() != null
+                          && inbound.getIdentifiedKey().getKeyRevision() == IdentifiedKey.Revision.LINKED_V2
+                          && inbound.getIdentifiedKey() instanceof final IdentifiedKeyImpl key) {
+                    if (!key.internalAddHolder(profile.getId())) {
+                      inbound.disconnect(
+                              Component.translatable("multiplayer.disconnect.invalid_public_key"));
+                    }
+                  }
+                  logger.info("neteaseMode end >>> UUID of player {} is {}", profile.getName(), profile.getId());
+                  mcConnection.setActiveSessionHandler(
+                          StateRegistry.LOGIN,
+                          new AuthSessionHandler(server, inbound, profile, true, serverId)
+                  );
+                }
+
+              } else if (response.statusCode() == 204) {
+                // Apparently an offline-mode user logged onto this online-mode proxy.
+                inbound.disconnect(
+                        Component.translatable("velocity.error.online-mode-only", NamedTextColor.RED));
+              } else {
+                // Something else went wrong
+                logger.error(
+                        "Got an unexpected error code {} whilst contacting Mojang to log in {} ({})",
+                        response.statusCode(), login.getUsername(), playerIp);
+                inbound.disconnect(Component.translatable("multiplayer.disconnect.authservers_down"));
+              }
+            }, mcConnection.eventLoop())
+            .thenRun(() -> {
+              try {
+                httpClient.close();
+              } catch (Exception e) {
+                // In Java 21, the HttpClient does not throw any Exception
+                // when trying to clean its resources, so this should not happen
+                logger.error("An unknown error occurred while trying to close an HttpClient", e);
+              }
+            });
+  }
+
+  private @NotNull GameProfile getGameProfile(NeteaseResponse.Entity entity) {
+    String utilizeName = entity.name();
+    List<GameProfile.Property> utilizeProperty = entity.properties();
+
+    if (entity.name() == null || entity.name().isEmpty()) {
+      utilizeName = login.getUsername();
+    }
+
+    if (utilizeProperty == null) {
+      utilizeProperty = new ArrayList<>();
+    }
+
+    GameProfile profile = new GameProfile(entity.id(), utilizeName, utilizeProperty);
+    return profile;
   }
 
   private EncryptionRequestPacket generateEncryptionRequest() {
