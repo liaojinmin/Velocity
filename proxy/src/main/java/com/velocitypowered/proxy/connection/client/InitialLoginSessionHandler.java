@@ -303,6 +303,8 @@ public class InitialLoginSessionHandler implements MinecraftSessionHandler {
     data.addProperty("username", login.getUsername());
     data.addProperty("serverId", serverId);
     data.addProperty("gameID", NeteaseConfig.getNeteaseConfig().getGameId());
+    // logger.info("serverId = {}", serverId);
+    // logger.info("url = {}", NeteaseConfig.getNeteaseConfig().getAuthUrl());
     // 请求网易认证服务
     HttpRequest httpRequest = HttpRequest.newBuilder()
             .headers("Content-Type", "application/json")
